@@ -26,8 +26,16 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Fetch open-source Luau repositories
+        run: |
+          mkdir -p .sources
+          git clone --depth 1 https://github.com/Sleitnick/RbxUtil.git .sources/RbxUtil
+          git clone --depth 1 https://github.com/evaera/roblox-lua-promise.git .sources/promise
+          git clone --depth 1 https://github.com/luau-lang/luau.git .sources/luau
+          git clone --depth 1 https://github.com/lune-org/lune.git .sources/lune
+
       - name: Build and validate Luau dataset
-        run: cargo run --release -- build
+        run: cargo run --release -- build data/raw .sources/RbxUtil/modules .sources/promise/lib .sources/luau/bench .sources/lune/tests
 
       - name: Commit processed dataset
         run: |
@@ -35,7 +43,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/processed/train.jsonl data/processed/stats.json
           if ! git diff --staged --quiet; then
-            git commit -m "data: rebuild Luau dataset"
+            git commit -m "data: rebuild Luau dataset from open-source Luau repos"
             git push
           fi
 
