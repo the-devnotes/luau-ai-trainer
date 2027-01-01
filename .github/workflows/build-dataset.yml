@@ -26,12 +26,15 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch open-source Luau repositories
+      - name: Fetch high-quality strict Luau repositories
         run: |
           mkdir -p .sources
           git clone --depth 1 https://github.com/Sleitnick/RbxUtil.git .sources/RbxUtil
           git clone --depth 1 https://github.com/evaera/roblox-lua-promise.git .sources/promise
-          git clone --depth 1 https://github.com/luau-lang/luau.git .sources/luau
+          git clone --depth 1 https://github.com/dphfox/Fusion.git .sources/Fusion
+          git clone --depth 1 https://github.com/Ukendio/jecs.git .sources/jecs
+          git clone --depth 1 https://github.com/MadStudioRoblox/ProfileStore.git .sources/ProfileStore
+          git clone --depth 1 https://github.com/MadStudioRoblox/Replica.git .sources/Replica
           git clone --depth 1 https://github.com/lune-org/lune.git .sources/lune
           # Executor-ready exploit scripts (verified sources, all MIT)
           git clone --depth 1 https://github.com/EdgeIY/infiniteyield.git .sources/infiniteyield
@@ -44,7 +47,23 @@ jobs:
           cp .sources/infiniteyield/source .sources/infiniteyield/iy.lua
 
       - name: Build and validate Luau dataset
-        run: cargo run --release -- build data/raw .sources/RbxUtil/modules .sources/promise/lib .sources/luau/bench .sources/lune/tests .sources/infiniteyield .sources/OpenDex .sources/Roblox-Scripts .sources/Exunys-ESP/src .sources/WindUI/src .sources/Birdy
+        run: |
+          cargo run --release -- build \
+            data/raw \
+            .sources/RbxUtil/modules \
+            .sources/promise/lib \
+            .sources/Fusion/src \
+            .sources/jecs/how_to \
+            .sources/jecs/examples \
+            .sources/ProfileStore \
+            .sources/Replica \
+            .sources/lune/tests \
+            .sources/infiniteyield \
+            .sources/OpenDex \
+            .sources/Roblox-Scripts \
+            .sources/Exunys-ESP/src \
+            .sources/WindUI/src \
+            .sources/Birdy
 
       - name: Commit processed dataset
         run: |
@@ -52,7 +71,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/processed/train.jsonl data/processed/stats.json
           if ! git diff --staged --quiet; then
-            git commit -m "data: rebuild Luau dataset from open-source Luau repos"
+            git commit -m "data: rebuild Luau dataset from production + executor-ready repos"
             git push
           fi
 
