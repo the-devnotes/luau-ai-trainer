@@ -1,6 +1,7 @@
 {
-  "total_scanned": 1,
-  "valid_luau": 1,
-  "skipped_invalid": 0,
-  "skipped_filtered": 0
+  "total_scanned": 553,
+  "valid_luau": 451,
+  "skipped_invalid": 30,
+  "skipped_filtered": 47,
+  "skipped_duplicate": 25
 }
