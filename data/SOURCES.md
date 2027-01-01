@@ -15,13 +15,16 @@ Verified sources wired into the pipeline. Repos below are cloned by
 | [Footagesus/WindUI](https://github.com/Footagesus/WindUI) | UI library for Roblox script hubs |
 | [kuskebabi/Birdy-Roblox-Place-Explorer](https://github.com/kuskebabi/Birdy-Roblox-Place-Explorer) | DEX-style place explorer |
 
-## General Luau corpora (already wired in the workflow)
+## Production strict Luau repos (GitHub)
 
 | Repo | What |
 |---|---|
 | [Sleitnick/RbxUtil](https://github.com/Sleitnick/RbxUtil) | Roblox utility modules |
 | [evaera/roblox-lua-promise](https://github.com/evaera/roblox-lua-promise) | Promise library |
-| [luau-lang/luau](https://github.com/luau-lang/luau) | Official Luau language repo (bench scripts) |
+| [dphfox/Fusion](https://github.com/dphfox/Fusion) | UI component framework (strict Luau) |
+| [Ukendio/jecs](https://github.com/Ukendio/jecs) | ECS library with examples |
+| [MadStudioRoblox/ProfileStore](https://github.com/MadStudioRoblox/ProfileStore) | DataStore wrapper |
+| [MadStudioRoblox/Replica](https://github.com/MadStudioRoblox/Replica) | Client-server replication library |
 | [lune-org/lune](https://github.com/lune-org/lune) | Lune runtime (test scripts) |
 
 ## Hugging Face datasets (for larger-scale fine-tuning)
