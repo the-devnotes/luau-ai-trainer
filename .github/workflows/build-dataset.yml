@@ -10,6 +10,9 @@ on:
       - '.github/workflows/build-dataset.yml'
   workflow_dispatch:
 
+concurrency:
+  group: dataset-${{ github.ref }}
+
 jobs:
   build-and-notify:
     runs-on: ubuntu-latest
@@ -30,12 +33,12 @@ jobs:
         run: |
           mkdir -p .sources
           git clone --depth 1 https://github.com/Sleitnick/RbxUtil.git .sources/RbxUtil
+          git clone --depth 1 https://github.com/Sleitnick/Knit.git .sources/Knit
           git clone --depth 1 https://github.com/evaera/roblox-lua-promise.git .sources/promise
-          git clone --depth 1 https://github.com/luau-lang/luau.git .sources/luau
-          git clone --depth 1 https://github.com/lune-org/lune.git .sources/lune
+          git clone --depth 1 https://github.com/dphfox/Fusion.git .sources/Fusion
 
       - name: Build and validate Luau dataset
-        run: cargo run --release -- build data/raw .sources/RbxUtil/modules .sources/promise/lib .sources/luau/bench .sources/lune/tests
+        run: cargo run --release -- build data/raw .sources/RbxUtil/modules .sources/Knit/src .sources/promise/lib .sources/Fusion/src
 
       - name: Commit processed dataset
         run: |
