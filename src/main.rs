@@ -124,14 +124,14 @@ fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
 
 fn notify_telegram() -> Result<(), Box<dyn std::error::Error>> {
     let token = match env::var("TELEGRAM_BOT_TOKEN") {
-        Ok(v) if !v.trim().is_empty() => v,
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => {
             println!("TELEGRAM_BOT_TOKEN not set, skipping Telegram notification.");
             return Ok(());
         }
     };
     let chat_id = match env::var("TELEGRAM_CHAT_ID") {
-        Ok(v) if !v.trim().is_empty() => v,
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => {
             println!("TELEGRAM_CHAT_ID not set, skipping Telegram notification.");
             return Ok(());
@@ -161,14 +161,21 @@ fn notify_telegram() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let api_url = format!("https://api.telegram.org/bot{token}/sendMessage");
-    ureq::post(&api_url).send_json(serde_json::json!({
+    match ureq::post(&api_url).send_json(serde_json::json!({
         "chat_id": chat_id,
         "text": text,
         "disable_web_page_preview": false
-    }))?;
-
-    println!("Telegram notification sent.");
-    Ok(())
+    })) {
+        Ok(_) => {
+            println!("Telegram notification sent.");
+            Ok(())
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("Telegram API HTTP {code}: {body}").into())
+        }
+        Err(err) => Err(Box::new(err)),
+    }
 }
 
 fn main() {
