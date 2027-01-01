@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use walkdir::WalkDir;
 
-const SYSTEM_PROMPT: &str = "You are an expert Luau programmer. Write, debug, fix bugs, and refactor clean, idiomatic, strictly typed Luau (--!strict) using task.wait, task.spawn, task.delay, os.clock(), and pcall for fallible external calls. Output only valid, corrected Luau code.";
+const SYSTEM_PROMPT: &str = "You are an expert Luau programmer. Write, debug, fix and refactor clean, idiomatic Luau. Use the task library instead of deprecated globals and pcall for fallible external calls.";
 
 #[derive(Serialize)]
 struct Message {
@@ -19,7 +19,7 @@ struct TrainingSample {
     messages: Vec<Message>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct BuildStats {
     total_scanned: usize,
     valid_luau: usize,
@@ -30,258 +30,202 @@ struct BuildStats {
 }
 
 fn is_probably_obfuscated(code: &str) -> bool {
-    let lines: Vec<&str> = code.lines().collect();
-    if lines.is_empty() {
-        return true;
-    }
-    let avg_len = code.len() / lines.len();
-    avg_len > 400
+    let lines = code.lines().count();
+    lines == 0 || code.len() / lines > 200
 }
 
 fn is_ignored_path(path: &Path) -> bool {
     let s = path.to_string_lossy().to_lowercase();
-    s.contains("/.git/")
-        || s.contains("/node_modules/")
-        || s.contains(".spec.")
-        || s.contains("spec.lua")
-        || s.contains(".test.")
-        || s.contains("wally")
-        || s.contains("packages/")
+    [
+        "/.git/",
+        "/node_modules/",
+        ".spec.",
+        "spec.lua",
+        ".test.",
+        "wally",
+        "packages/",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
 }
 
-fn make_sample(user_prompt: String, assistant_code: &str) -> TrainingSample {
+fn module_name(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
+    let name = if stem == "init" {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("module")
+    } else {
+        stem
+    };
+    name.replace(['_', '-'], " ")
+}
+
+fn make_sample(user: String, assistant: &str) -> TrainingSample {
+    let message = |role, content| Message { role, content };
     TrainingSample {
         messages: vec![
-            Message {
-                role: "system",
-                content: SYSTEM_PROMPT.to_string(),
-            },
-            Message {
-                role: "user",
-                content: user_prompt,
-            },
-            Message {
-                role: "assistant",
-                content: assistant_code.to_string(),
-            },
+            message("system", SYSTEM_PROMPT.to_string()),
+            message("user", user),
+            message("assistant", assistant.to_string()),
         ],
     }
 }
 
+fn has_call(code: &str, call: &str) -> bool {
+    code.match_indices(call).any(|(i, _)| {
+        !code[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || "_.:".contains(c))
+    })
+}
+
 fn inject_legacy_patterns(code: &str) -> Option<String> {
     let mut mutated = code.to_string();
-    let mut changed = false;
-
     for (modern, legacy) in [
         ("task.wait(", "wait("),
         ("task.spawn(", "spawn("),
         ("task.delay(", "delay("),
     ] {
-        if mutated.contains(modern) {
-            mutated = mutated.replace(modern, legacy);
-            changed = true;
-        }
+        mutated = mutated.replace(modern, legacy);
     }
-
-    if mutated.starts_with("--!strict") {
-        mutated = mutated.trim_start_matches("--!strict").trim_start().to_string();
-        changed = true;
-    }
-
-    if changed {
-        Some(mutated)
-    } else {
-        None
-    }
+    (mutated != code).then_some(mutated)
 }
 
+/// Removes the last line that is exactly `end`, so `end` inside words or strings is never touched.
 fn inject_syntax_bug(code: &str) -> Option<String> {
-    if let Some(pos) = code.rfind("end") {
-        let mut broken = String::with_capacity(code.len());
-        broken.push_str(&code[..pos]);
-        broken.push_str(&code[pos + 3..]);
-        if full_moon::parse(&broken).is_err() {
-            return Some(broken.trim_end().to_string());
-        }
-    }
-    None
+    let mut lines: Vec<&str> = code.lines().collect();
+    let pos = lines.iter().rposition(|l| l.trim() == "end")?;
+    lines.remove(pos);
+    let broken = lines.join("\n");
+    full_moon::parse(&broken).is_err().then_some(broken)
 }
 
 fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().skip(2).collect();
-    let source_dirs: Vec<String> = if args.is_empty() {
-        vec!["data/raw".to_string()]
-    } else {
-        args
-    };
+    let mut source_dirs: Vec<String> = env::args().skip(2).collect();
+    if source_dirs.is_empty() {
+        source_dirs.push("data/raw".to_string());
+    }
 
     let out_dir = Path::new("data/processed");
     fs::create_dir_all(out_dir)?;
-
-    let out_file = File::create(out_dir.join("train.jsonl"))?;
-    let mut writer = BufWriter::new(out_file);
+    let mut writer = BufWriter::new(File::create(out_dir.join("train.jsonl"))?);
     let mut seen = HashSet::new();
-
-    let mut stats = BuildStats {
-        total_scanned: 0,
-        valid_luau: 0,
-        training_samples: 0,
-        skipped_invalid: 0,
-        skipped_filtered: 0,
-        skipped_duplicate: 0,
-    };
+    let mut stats = BuildStats::default();
 
     for dir in &source_dirs {
-        let root = Path::new(dir);
-        if !root.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in WalkDir::new(dir)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             let path = entry.path();
-            if !path.is_file() || is_ignored_path(path) {
-                continue;
-            }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if ext != "luau" && ext != "lua" {
+            if !path.is_file() || is_ignored_path(path) || (ext != "luau" && ext != "lua") {
                 continue;
             }
 
             stats.total_scanned += 1;
-            let code = match fs::read_to_string(path) {
-                Ok(c) => c.trim().to_string(),
-                Err(_) => {
-                    stats.skipped_filtered += 1;
-                    continue;
-                }
+            let Ok(raw) = fs::read_to_string(path) else {
+                stats.skipped_filtered += 1;
+                continue;
             };
+            let code = raw.replace("\r\n", "\n").trim().to_string();
 
-            if code.len() < 80 || code.len() > 24_000 || is_probably_obfuscated(&code) {
+            // 6000 bytes keeps prompt + broken code + answer within the training context.
+            if code.len() < 80
+                || code.len() > 6000
+                || is_probably_obfuscated(&code)
+                || ["wait(", "spawn(", "delay("]
+                    .iter()
+                    .any(|c| has_call(&code, c))
+            {
                 stats.skipped_filtered += 1;
                 continue;
             }
-
-            if !seen.insert(code.clone()) {
+            if !seen.insert(code.split_whitespace().collect::<String>()) {
                 stats.skipped_duplicate += 1;
                 continue;
             }
-
             if full_moon::parse(&code).is_err() {
                 stats.skipped_invalid += 1;
                 continue;
             }
 
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("module")
-                .replace(['_', '-'], " ");
-
-            let gen_sample = make_sample(
-                format!("Write a clean, idiomatic --!strict Luau script for: {name}"),
+            let name = module_name(path);
+            let strict = if code.starts_with("--!strict") {
+                "--!strict "
+            } else {
+                ""
+            };
+            let mut samples = vec![make_sample(
+                format!("Write a {strict}Luau module named \"{name}\"."),
                 &code,
-            );
-            writeln!(writer, "{}", serde_json::to_string(&gen_sample)?)?;
-            stats.training_samples += 1;
-
-            if let Some(legacy_code) = inject_legacy_patterns(&code) {
-                let refactor_sample = make_sample(
-                    format!("Refactor and fix deprecated patterns in this Luau script to clean --!strict Luau:\n\n{legacy_code}"),
+            )];
+            if let Some(legacy) = inject_legacy_patterns(&code) {
+                samples.push(make_sample(
+                    format!("Replace the deprecated scheduler calls in this Luau code:\n\n{legacy}"),
                     &code,
-                );
-                writeln!(writer, "{}", serde_json::to_string(&refactor_sample)?)?;
-                stats.training_samples += 1;
+                ));
+            }
+            if let Some(broken) = inject_syntax_bug(&code) {
+                samples.push(make_sample(
+                    format!("Debug and fix the syntax error in this Luau code:\n\n{broken}"),
+                    &code,
+                ));
             }
 
-            if let Some(broken_code) = inject_syntax_bug(&code) {
-                let fix_sample = make_sample(
-                    format!("Debug and fix the syntax error in this Luau code:\n\n{broken_code}"),
-                    &code,
-                );
-                writeln!(writer, "{}", serde_json::to_string(&fix_sample)?)?;
-                stats.training_samples += 1;
+            for sample in &samples {
+                writeln!(writer, "{}", serde_json::to_string(sample)?)?;
             }
-
+            stats.training_samples += samples.len();
             stats.valid_luau += 1;
         }
     }
 
     writer.flush()?;
-    fs::write(
-        out_dir.join("stats.json"),
-        serde_json::to_string_pretty(&stats)?,
-    )?;
-
-    println!(
-        "Dataset built: scanned={}, valid_files={}, training_samples={}, invalid={}, filtered={}, duplicates={}",
-        stats.total_scanned,
-        stats.valid_luau,
-        stats.training_samples,
-        stats.skipped_invalid,
-        stats.skipped_filtered,
-        stats.skipped_duplicate
-    );
+    let json = serde_json::to_string_pretty(&stats)?;
+    println!("Dataset built: {json}");
+    fs::write(out_dir.join("stats.json"), json)?;
     Ok(())
 }
 
+fn env_value(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn notify_telegram() -> Result<(), Box<dyn std::error::Error>> {
-    let token = match env::var("TELEGRAM_BOT_TOKEN") {
-        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => {
-            println!("TELEGRAM_BOT_TOKEN not set, skipping Telegram notification.");
-            return Ok(());
-        }
-    };
-    let chat_id = match env::var("TELEGRAM_CHAT_ID") {
-        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => {
-            println!("TELEGRAM_CHAT_ID not set, skipping Telegram notification.");
-            return Ok(());
-        }
+    let (Some(token), Some(chat_id)) = (
+        env_value("TELEGRAM_BOT_TOKEN"),
+        env_value("TELEGRAM_CHAT_ID"),
+    ) else {
+        println!("Telegram secrets not set, skipping notification.");
+        return Ok(());
     };
 
-    let stats_raw = fs::read_to_string("data/processed/stats.json")?;
-    let stats: BuildStats = serde_json::from_str(&stats_raw)?;
-    let repo = env::var("GITHUB_REPOSITORY")
-        .unwrap_or_else(|_| "the-devnotes/luau-ai-trainer".to_string());
-    let colab_url = format!(
-        "https://colab.research.google.com/github/{repo}/blob/main/notebooks/train_luau_colab.ipynb"
-    );
-
+    let stats: BuildStats =
+        serde_json::from_str(&fs::read_to_string("data/processed/stats.json")?)?;
+    let repo = env_value("GITHUB_REPOSITORY")
+        .unwrap_or_else(|| "the-devnotes/luau-ai-trainer".to_string());
     let text = format!(
-        "Luau AI Dataset Siap!\n\n\
-         Scanned: {}\n\
-         Valid Luau Files: {}\n\
-         Total Training Samples: {}\n\
-         (write + debug/fix + refactor)\n\
-         Invalid Syntax: {}\n\
-         Filtered: {}\n\
-         Duplicates: {}\n\n\
-         Lanjut training di Google Colab:\n{}",
-        stats.total_scanned,
-        stats.valid_luau,
-        stats.training_samples,
-        stats.skipped_invalid,
-        stats.skipped_filtered,
-        stats.skipped_duplicate,
-        colab_url
+        "Luau AI Dataset Siap!\n\nFile valid: {}\nSampel: {}\n\nLanjut di Colab:\nhttps://colab.research.google.com/github/{repo}/blob/main/notebooks/train_luau_colab.ipynb",
+        stats.valid_luau, stats.training_samples
     );
 
-    let api_url = format!("https://api.telegram.org/bot{token}/sendMessage");
-    match ureq::post(&api_url).send_json(serde_json::json!({
-        "chat_id": chat_id,
-        "text": text,
-        "disable_web_page_preview": false
-    })) {
-        Ok(_) => {
-            println!("Telegram notification sent.");
-            Ok(())
-        }
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
-            Err(format!("Telegram API HTTP {code}: {body}").into())
-        }
-        Err(err) => Err(Box::new(err)),
-    }
+    // The error is not printed in full because the request URL contains the bot token.
+    ureq::post(&format!("https://api.telegram.org/bot{token}/sendMessage"))
+        .send_json(serde_json::json!({ "chat_id": chat_id, "text": text }))
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("Telegram API HTTP {code}"),
+            ureq::Error::Transport(_) => "Telegram network error".to_string(),
+        })?;
+    println!("Telegram notification sent.");
+    Ok(())
 }
 
 fn main() {
