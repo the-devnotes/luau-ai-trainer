@@ -1,6 +1,7 @@
 {
   "total_scanned": 553,
   "valid_luau": 451,
+  "training_samples": 870,
   "skipped_invalid": 30,
   "skipped_filtered": 47,
   "skipped_duplicate": 25
