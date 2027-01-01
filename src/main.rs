@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use walkdir::WalkDir;
 
-const SYSTEM_PROMPT: &str = "You are an expert Luau programmer. Write clean, idiomatic, strictly typed Luau (--!strict) using task.wait, task.spawn, task.delay, os.clock(), and pcall for fallible external calls. Output only valid Luau code.";
+const SYSTEM_PROMPT: &str = "You are an expert Luau programmer. Write, debug, fix bugs, and refactor clean, idiomatic, strictly typed Luau (--!strict) using task.wait, task.spawn, task.delay, os.clock(), and pcall for fallible external calls. Output only valid, corrected Luau code.";
 
 #[derive(Serialize)]
 struct Message {
@@ -23,6 +23,7 @@ struct TrainingSample {
 struct BuildStats {
     total_scanned: usize,
     valid_luau: usize,
+    training_samples: usize,
     skipped_invalid: usize,
     skipped_filtered: usize,
     skipped_duplicate: usize,
@@ -48,6 +49,64 @@ fn is_ignored_path(path: &Path) -> bool {
         || s.contains("packages/")
 }
 
+fn make_sample(user_prompt: String, assistant_code: &str) -> TrainingSample {
+    TrainingSample {
+        messages: vec![
+            Message {
+                role: "system",
+                content: SYSTEM_PROMPT.to_string(),
+            },
+            Message {
+                role: "user",
+                content: user_prompt,
+            },
+            Message {
+                role: "assistant",
+                content: assistant_code.to_string(),
+            },
+        ],
+    }
+}
+
+fn inject_legacy_patterns(code: &str) -> Option<String> {
+    let mut mutated = code.to_string();
+    let mut changed = false;
+
+    for (modern, legacy) in [
+        ("task.wait(", "wait("),
+        ("task.spawn(", "spawn("),
+        ("task.delay(", "delay("),
+    ] {
+        if mutated.contains(modern) {
+            mutated = mutated.replace(modern, legacy);
+            changed = true;
+        }
+    }
+
+    if mutated.starts_with("--!strict") {
+        mutated = mutated.trim_start_matches("--!strict").trim_start().to_string();
+        changed = true;
+    }
+
+    if changed {
+        Some(mutated)
+    } else {
+        None
+    }
+}
+
+fn inject_syntax_bug(code: &str) -> Option<String> {
+    if let Some(pos) = code.rfind("end") {
+        let mut broken = String::with_capacity(code.len());
+        broken.push_str(&code[..pos]);
+        broken.push_str(&code[pos + 3..]);
+        if full_moon::parse(&broken).is_err() {
+            return Some(broken.trim_end().to_string());
+        }
+    }
+    None
+}
+
 fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(2).collect();
     let source_dirs: Vec<String> = if args.is_empty() {
@@ -66,6 +125,7 @@ fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
     let mut stats = BuildStats {
         total_scanned: 0,
         valid_luau: 0,
+        training_samples: 0,
         skipped_invalid: 0,
         skipped_filtered: 0,
         skipped_duplicate: 0,
@@ -116,24 +176,31 @@ fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or("module")
                 .replace(['_', '-'], " ");
 
-            let sample = TrainingSample {
-                messages: vec![
-                    Message {
-                        role: "system",
-                        content: SYSTEM_PROMPT.to_string(),
-                    },
-                    Message {
-                        role: "user",
-                        content: format!("Write a clean, idiomatic Luau script for: {name}"),
-                    },
-                    Message {
-                        role: "assistant",
-                        content: code,
-                    },
-                ],
-            };
+            let gen_sample = make_sample(
+                format!("Write a clean, idiomatic --!strict Luau script for: {name}"),
+                &code,
+            );
+            writeln!(writer, "{}", serde_json::to_string(&gen_sample)?)?;
+            stats.training_samples += 1;
 
-            writeln!(writer, "{}", serde_json::to_string(&sample)?)?;
+            if let Some(legacy_code) = inject_legacy_patterns(&code) {
+                let refactor_sample = make_sample(
+                    format!("Refactor and fix deprecated patterns in this Luau script to clean --!strict Luau:\n\n{legacy_code}"),
+                    &code,
+                );
+                writeln!(writer, "{}", serde_json::to_string(&refactor_sample)?)?;
+                stats.training_samples += 1;
+            }
+
+            if let Some(broken_code) = inject_syntax_bug(&code) {
+                let fix_sample = make_sample(
+                    format!("Debug and fix the syntax error in this Luau code:\n\n{broken_code}"),
+                    &code,
+                );
+                writeln!(writer, "{}", serde_json::to_string(&fix_sample)?)?;
+                stats.training_samples += 1;
+            }
+
             stats.valid_luau += 1;
         }
     }
@@ -145,9 +212,10 @@ fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     println!(
-        "Dataset built: scanned={}, valid={}, invalid={}, filtered={}, duplicates={}",
+        "Dataset built: scanned={}, valid_files={}, training_samples={}, invalid={}, filtered={}, duplicates={}",
         stats.total_scanned,
         stats.valid_luau,
+        stats.training_samples,
         stats.skipped_invalid,
         stats.skipped_filtered,
         stats.skipped_duplicate
@@ -182,13 +250,16 @@ fn notify_telegram() -> Result<(), Box<dyn std::error::Error>> {
     let text = format!(
         "Luau AI Dataset Siap!\n\n\
          Scanned: {}\n\
-         Valid Luau: {}\n\
+         Valid Luau Files: {}\n\
+         Total Training Samples: {}\n\
+         (write + debug/fix + refactor)\n\
          Invalid Syntax: {}\n\
          Filtered: {}\n\
          Duplicates: {}\n\n\
          Lanjut training di Google Colab:\n{}",
         stats.total_scanned,
         stats.valid_luau,
+        stats.training_samples,
         stats.skipped_invalid,
         stats.skipped_filtered,
         stats.skipped_duplicate,
