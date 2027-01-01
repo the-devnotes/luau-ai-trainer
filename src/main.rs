@@ -1,0 +1,189 @@
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use walkdir::WalkDir;
+
+const SYSTEM_PROMPT: &str = "You are an expert Luau programmer. Write clean, idiomatic, strictly typed Luau (--!strict) using task.wait, task.spawn, task.delay, os.clock(), and pcall for fallible external calls. Output only valid Luau code.";
+
+#[derive(Serialize)]
+struct Message {
+    role: &'static str,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct TrainingSample {
+    messages: Vec<Message>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BuildStats {
+    total_scanned: usize,
+    valid_luau: usize,
+    skipped_invalid: usize,
+    skipped_filtered: usize,
+}
+
+fn is_probably_obfuscated(code: &str) -> bool {
+    let lines: Vec<&str> = code.lines().collect();
+    if lines.is_empty() {
+        return true;
+    }
+    let avg_len = code.len() / lines.len();
+    avg_len > 400
+}
+
+fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
+    let raw_dir = Path::new("data/raw");
+    let out_dir = Path::new("data/processed");
+    fs::create_dir_all(out_dir)?;
+
+    let out_file = File::create(out_dir.join("train.jsonl"))?;
+    let mut writer = BufWriter::new(out_file);
+
+    let mut stats = BuildStats {
+        total_scanned: 0,
+        valid_luau: 0,
+        skipped_invalid: 0,
+        skipped_filtered: 0,
+    };
+
+    if raw_dir.exists() {
+        for entry in WalkDir::new(raw_dir).into_iter().filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext != "luau" && ext != "lua" {
+                continue;
+            }
+
+            stats.total_scanned += 1;
+            let code = match fs::read_to_string(path) {
+                Ok(c) => c.trim().to_string(),
+                Err(_) => {
+                    stats.skipped_filtered += 1;
+                    continue;
+                }
+            };
+
+            if code.len() < 40 || code.len() > 65_536 || is_probably_obfuscated(&code) {
+                stats.skipped_filtered += 1;
+                continue;
+            }
+
+            if full_moon::parse(&code).is_err() {
+                eprintln!("Invalid Luau syntax skipped: {}", path.display());
+                stats.skipped_invalid += 1;
+                continue;
+            }
+
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("module")
+                .replace(['_', '-'], " ");
+
+            let sample = TrainingSample {
+                messages: vec![
+                    Message {
+                        role: "system",
+                        content: SYSTEM_PROMPT.to_string(),
+                    },
+                    Message {
+                        role: "user",
+                        content: format!("Write a strict Luau script for: {name}"),
+                    },
+                    Message {
+                        role: "assistant",
+                        content: code,
+                    },
+                ],
+            };
+
+            writeln!(writer, "{}", serde_json::to_string(&sample)?)?;
+            stats.valid_luau += 1;
+        }
+    }
+
+    writer.flush()?;
+    fs::write(
+        out_dir.join("stats.json"),
+        serde_json::to_string_pretty(&stats)?,
+    )?;
+
+    println!(
+        "Dataset built: scanned={}, valid={}, invalid={}, filtered={}",
+        stats.total_scanned, stats.valid_luau, stats.skipped_invalid, stats.skipped_filtered
+    );
+    Ok(())
+}
+
+fn notify_telegram() -> Result<(), Box<dyn std::error::Error>> {
+    let token = match env::var("TELEGRAM_BOT_TOKEN") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            println!("TELEGRAM_BOT_TOKEN not set, skipping Telegram notification.");
+            return Ok(());
+        }
+    };
+    let chat_id = match env::var("TELEGRAM_CHAT_ID") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            println!("TELEGRAM_CHAT_ID not set, skipping Telegram notification.");
+            return Ok(());
+        }
+    };
+
+    let stats_raw = fs::read_to_string("data/processed/stats.json")?;
+    let stats: BuildStats = serde_json::from_str(&stats_raw)?;
+    let repo = env::var("GITHUB_REPOSITORY")
+        .unwrap_or_else(|_| "the-devnotes/luau-ai-trainer".to_string());
+    let colab_url = format!(
+        "https://colab.research.google.com/github/{repo}/blob/main/notebooks/train_luau_colab.ipynb"
+    );
+
+    let text = format!(
+        "Luau AI Dataset Siap!\n\n\
+         Scanned: {}\n\
+         Valid Luau: {}\n\
+         Invalid Syntax: {}\n\
+         Filtered: {}\n\n\
+         Lanjut training di Google Colab:\n{}",
+        stats.total_scanned,
+        stats.valid_luau,
+        stats.skipped_invalid,
+        stats.skipped_filtered,
+        colab_url
+    );
+
+    let api_url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    ureq::post(&api_url).send_json(serde_json::json!({
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": false
+    }))?;
+
+    println!("Telegram notification sent.");
+    Ok(())
+}
+
+fn main() {
+    let cmd = env::args().nth(1).unwrap_or_else(|| "build".to_string());
+    let res = match cmd.as_str() {
+        "build" => build_dataset(),
+        "notify" => notify_telegram(),
+        other => {
+            eprintln!("Unknown command: {other}. Use `build` or `notify`.");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(err) = res {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+}
