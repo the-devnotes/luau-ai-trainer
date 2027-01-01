@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -24,6 +25,7 @@ struct BuildStats {
     valid_luau: usize,
     skipped_invalid: usize,
     skipped_filtered: usize,
+    skipped_duplicate: usize,
 }
 
 fn is_probably_obfuscated(code: &str) -> bool {
@@ -35,25 +37,48 @@ fn is_probably_obfuscated(code: &str) -> bool {
     avg_len > 400
 }
 
+fn is_ignored_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_lowercase();
+    s.contains("/.git/")
+        || s.contains("/node_modules/")
+        || s.contains(".spec.")
+        || s.contains("spec.lua")
+        || s.contains(".test.")
+        || s.contains("wally")
+        || s.contains("packages/")
+}
+
 fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
-    let raw_dir = Path::new("data/raw");
+    let args: Vec<String> = env::args().skip(2).collect();
+    let source_dirs: Vec<String> = if args.is_empty() {
+        vec!["data/raw".to_string()]
+    } else {
+        args
+    };
+
     let out_dir = Path::new("data/processed");
     fs::create_dir_all(out_dir)?;
 
     let out_file = File::create(out_dir.join("train.jsonl"))?;
     let mut writer = BufWriter::new(out_file);
+    let mut seen = HashSet::new();
 
     let mut stats = BuildStats {
         total_scanned: 0,
         valid_luau: 0,
         skipped_invalid: 0,
         skipped_filtered: 0,
+        skipped_duplicate: 0,
     };
 
-    if raw_dir.exists() {
-        for entry in WalkDir::new(raw_dir).into_iter().filter_map(Result::ok) {
+    for dir in &source_dirs {
+        let root = Path::new(dir);
+        if !root.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || is_ignored_path(path) {
                 continue;
             }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -70,13 +95,17 @@ fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            if code.len() < 40 || code.len() > 65_536 || is_probably_obfuscated(&code) {
+            if code.len() < 80 || code.len() > 24_000 || is_probably_obfuscated(&code) {
                 stats.skipped_filtered += 1;
                 continue;
             }
 
+            if !seen.insert(code.clone()) {
+                stats.skipped_duplicate += 1;
+                continue;
+            }
+
             if full_moon::parse(&code).is_err() {
-                eprintln!("Invalid Luau syntax skipped: {}", path.display());
                 stats.skipped_invalid += 1;
                 continue;
             }
@@ -95,7 +124,7 @@ fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     Message {
                         role: "user",
-                        content: format!("Write a strict Luau script for: {name}"),
+                        content: format!("Write a clean, idiomatic Luau script for: {name}"),
                     },
                     Message {
                         role: "assistant",
@@ -116,8 +145,12 @@ fn build_dataset() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     println!(
-        "Dataset built: scanned={}, valid={}, invalid={}, filtered={}",
-        stats.total_scanned, stats.valid_luau, stats.skipped_invalid, stats.skipped_filtered
+        "Dataset built: scanned={}, valid={}, invalid={}, filtered={}, duplicates={}",
+        stats.total_scanned,
+        stats.valid_luau,
+        stats.skipped_invalid,
+        stats.skipped_filtered,
+        stats.skipped_duplicate
     );
     Ok(())
 }
@@ -151,12 +184,14 @@ fn notify_telegram() -> Result<(), Box<dyn std::error::Error>> {
          Scanned: {}\n\
          Valid Luau: {}\n\
          Invalid Syntax: {}\n\
-         Filtered: {}\n\n\
+         Filtered: {}\n\
+         Duplicates: {}\n\n\
          Lanjut training di Google Colab:\n{}",
         stats.total_scanned,
         stats.valid_luau,
         stats.skipped_invalid,
         stats.skipped_filtered,
+        stats.skipped_duplicate,
         colab_url
     );
 
@@ -184,7 +219,7 @@ fn main() {
         "build" => build_dataset(),
         "notify" => notify_telegram(),
         other => {
-            eprintln!("Unknown command: {other}. Use `build` or `notify`.");
+            eprintln!("Unknown command: {other}. Use `build [dirs...]` or `notify`.");
             std::process::exit(1);
         }
     };
