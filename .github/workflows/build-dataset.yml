@@ -26,29 +26,25 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch high-quality strict Luau repositories
+      - name: Fetch open-source Luau repositories
         run: |
           mkdir -p .sources
           git clone --depth 1 https://github.com/Sleitnick/RbxUtil.git .sources/RbxUtil
           git clone --depth 1 https://github.com/evaera/roblox-lua-promise.git .sources/promise
-          git clone --depth 1 https://github.com/dphfox/Fusion.git .sources/Fusion
-          git clone --depth 1 https://github.com/Ukendio/jecs.git .sources/jecs
-          git clone --depth 1 https://github.com/MadStudioRoblox/ProfileStore.git .sources/ProfileStore
-          git clone --depth 1 https://github.com/MadStudioRoblox/Replica.git .sources/Replica
+          git clone --depth 1 https://github.com/luau-lang/luau.git .sources/luau
           git clone --depth 1 https://github.com/lune-org/lune.git .sources/lune
+          # Executor-ready exploit scripts (verified sources, all MIT)
+          git clone --depth 1 https://github.com/EdgeIY/infiniteyield.git .sources/infiniteyield
+          git clone --depth 1 https://github.com/dogmastr/OpenDex.git .sources/OpenDex
+          git clone --depth 1 https://github.com/0x100C/Roblox-Scripts.git .sources/Roblox-Scripts
+          git clone --depth 1 https://github.com/Exunys/Exunys-ESP.git .sources/Exunys-ESP
+          git clone --depth 1 https://github.com/Footagesus/WindUI.git .sources/WindUI
+          git clone --depth 1 https://github.com/kuskebabi/Birdy-Roblox-Place-Explorer.git .sources/Birdy
+          # Infinite Yield's main script has no extension ("source") -> give it a .lua name
+          cp .sources/infiniteyield/source .sources/infiniteyield/iy.lua
 
       - name: Build and validate Luau dataset
-        run: |
-          cargo run --release -- build \
-            data/raw \
-            .sources/RbxUtil/modules \
-            .sources/promise/lib \
-            .sources/Fusion/src \
-            .sources/jecs/how_to \
-            .sources/jecs/examples \
-            .sources/ProfileStore \
-            .sources/Replica \
-            .sources/lune/tests
+        run: cargo run --release -- build data/raw .sources/RbxUtil/modules .sources/promise/lib .sources/luau/bench .sources/lune/tests .sources/infiniteyield .sources/OpenDex .sources/Roblox-Scripts .sources/Exunys-ESP/src .sources/WindUI/src .sources/Birdy
 
       - name: Commit processed dataset
         run: |
@@ -56,7 +52,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/processed/train.jsonl data/processed/stats.json
           if ! git diff --staged --quiet; then
-            git commit -m "data: rebuild strict Luau dataset from production repos"
+            git commit -m "data: rebuild Luau dataset from open-source Luau repos"
             git push
           fi
 
